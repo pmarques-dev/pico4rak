@@ -2,9 +2,12 @@
 #include "RPi_Pico_TimerInterrupt.h"
 
 //TODO:
-// - move homing to interrupt:
-//    - home both LEFT and RIGHT simultaneously
-//    - home MIDDLE after that
+// x - move homing to interrupt:
+//    x - home both LEFT and RIGHT simultaneously
+//    x - home MIDDLE after that
+// - change the axis angles to follow cartesian right hand rotation directions
+//   - change directions appropriately
+//   - change the zero reference to be the horizontal angle (the homing position will be some calibrated angle)
 // - fix speed in the add target IK version
 // - publish on github
 
@@ -68,6 +71,54 @@ enum {
 #define MICROSTEPS 16
 static const float steps_per_radian = (6 * 200 * MICROSTEPS) / (2 * M_PI);
 
+// define approximate homing trajectory speed in rad/s. This is then quantized
+// into an integer number of timer interrupts per step
+static const float homing_speed = 0.5;
+
+// interrupts per step that produces the desired homing speed
+static const int homing_ints_per_step = (INTERRUPT_FREQ / (steps_per_radian * homing_speed)) + 0.5;
+
+
+// -----------------------------------------------------------------------------
+// stepper hardware pin abstractions
+
+// positive == true means move in the positive angle direction (home = 0.0 rads)
+static void set_stepper_dir(int axis, bool positive)
+{
+	switch (axis) {
+	case AXIS_LEFT: digitalWrite(PIN_DIR_L, positive); break;
+	case AXIS_MIDDLE: digitalWrite(PIN_DIR_M, positive); break;
+	case AXIS_RIGHT: digitalWrite(PIN_DIR_R, !positive); break;  // right motor is reversed
+	}
+}
+
+static void write_step_pin(int axis, int value)
+{
+	switch (axis) {
+	case AXIS_LEFT: digitalWrite(PIN_STEP_L, value); break;
+	case AXIS_MIDDLE: digitalWrite(PIN_STEP_M, value); break;
+	case AXIS_RIGHT: digitalWrite(PIN_STEP_R, value); break;
+	}
+}
+
+// returns true when the pin is in front of the sensor
+static bool get_home_pin_state(int axis)
+{
+	switch (axis) {
+	case AXIS_LEFT: return digitalRead(PIN_SENS_L);
+	case AXIS_MIDDLE: return digitalRead(PIN_SENS_M);
+	case AXIS_RIGHT: return digitalRead(PIN_SENS_R);
+	}
+	return false;
+}
+
+static void stepper_enable(bool enable)
+{
+	// the pin is reverse
+	digitalWrite(PIN_EN, !enable);
+}
+
+
 // -----------------------------------------------------------------------------
 //     current state
 
@@ -84,7 +135,76 @@ static axis_state_t axis_states[AXIS_COUNT];
 static volatile robot_state_t current_state = STATE_STOP;
 
 
-// used for MOVING state (set when entering moving state or entering a new
+// data used for HOMING state (initialized when entering HOMING state)
+
+struct homing_substate_t {
+	// 0: moving away from sensor mark (if it happens to start over the sensor mark)
+	// 1: moving towards the sensor mark
+	// 2: counting steps to cross sensor mark into sensor count
+	// 3: moving backwards for half a sensor count, using step_count
+	// 4: done, axis is now in home position
+	int phase;
+	int sensor_count;
+	int step_count;
+
+	bool is_done(void) {
+		return phase == 4;
+	}
+
+	void reset(void) {
+		phase = 0;
+		sensor_count = 0;
+		step_count = 0;
+	}
+
+	// called every "homing_ints_per_step" interrupts to get the direction
+	// of the next step (or 0 to not step)
+	int get_step(int axis) {
+		int ret = 0, start_phase = phase;
+		switch (phase) {
+			case 0:
+				// move forward until getting out of the marker
+				ret = 1;
+				if (!get_home_pin_state(axis)) {
+					// give a little slack to avoid spurious
+					// signals to trigger a state change
+					step_count++;
+					if (step_count > 20)
+						phase = 1;
+				}
+				break;
+			case 1:
+				ret = -1;
+				if (get_home_pin_state(axis))
+					phase = 2;
+				break;
+			case 2:
+				ret = 1;
+				sensor_count++;
+				if (!get_home_pin_state(axis)) {
+					if (sensor_count > 20)
+						phase = 3;
+				}
+				break;
+			case 3:
+				ret = -1;
+				step_count++;
+				if (step_count >= sensor_count / 2)
+					phase = 4;
+				break;
+			case 4:
+				return 0;
+		}
+		if (start_phase != phase) {
+			step_count = 0;
+			ret = 0;
+		}
+		return ret;
+	}
+};
+static homing_substate_t hs_axis[AXIS_COUNT];
+
+// data used for MOVING state (set when entering moving state or entering a new
 // trajectory point)
 
 class spline_t {
@@ -150,44 +270,6 @@ static void add_target_point(const target_t &t)
 
 // -----------------------------------------------------------------------------
 
-// stepper hardware pin abstractions
-
-// positive == true means move in the positive angle direction (home = 0.0 rads)
-static void set_stepper_dir(int axis, bool positive)
-{
-	switch (axis) {
-	case AXIS_LEFT: digitalWrite(PIN_DIR_L, positive); break;
-	case AXIS_MIDDLE: digitalWrite(PIN_DIR_M, positive); break;
-	case AXIS_RIGHT: digitalWrite(PIN_DIR_R, !positive); break;  // right motor is reversed
-	}
-}
-
-static void write_step_pin(int axis, int value)
-{
-	switch (axis) {
-	case AXIS_LEFT: digitalWrite(PIN_STEP_L, value); break;
-	case AXIS_MIDDLE: digitalWrite(PIN_STEP_M, value); break;
-	case AXIS_RIGHT: digitalWrite(PIN_STEP_R, value); break;
-	}
-}
-
-// returns true when the pin is in front of the sensor
-static bool get_home_pin_state(int axis)
-{
-	switch (axis) {
-	case AXIS_LEFT: return digitalRead(PIN_SENS_L);
-	case AXIS_MIDDLE: return digitalRead(PIN_SENS_M);
-	case AXIS_RIGHT: return digitalRead(PIN_SENS_R);
-	}
-	return false;
-}
-
-static void stepper_enable(bool enable)
-{
-	// the pin is reverse
-	digitalWrite(PIN_EN, !enable);
-}
-
 
 // timer interrupt that controls the stepper motors
 static RPI_PICO_Timer ITimer1(1);
@@ -203,7 +285,7 @@ static bool use_next_target_point(void)
 
 	// update all the splines for this next trajectory, starting at the
 	// current state and finishing at the target point
-	for (int i = 0; i < 3; i++) {
+	for (int i = 0; i < AXIS_COUNT; i++) {
 		float p0 = axis_states[i].angle;
 		float m0 = axis_states[i].speed * tgt.time;
 		float p1 = tgt.axis[i].angle;
@@ -225,49 +307,57 @@ static bool use_next_target_point(void)
 	return true;
 }
 
-static bool timer_handler(struct repeating_timer *dummy)
+
+static void handle_stop_state(int *step)
 {
-	// avoid compiler warning
-	(void) dummy;
-
-	class dummy_t {
-	public:
-		dummy_t() { digitalWrite(PIN_HEADER_27, 1); }
-		~dummy_t() { digitalWrite(PIN_HEADER_27, 0); }
-	};
-	dummy_t dummy_pin;
-
-	// if the current state is homing, the timer function must do nothing
-	// and not interfere with the homing procedure
-	if (current_state == STATE_HOMING)
-		return true;
-
-	// start by setting all step pins to zero to end a step pulse that may
-	// have been started on a previous call
-	for (int i = 0; i < 3; i++)
-		write_step_pin(i, 0);
-
-	// whether we are stopped or moving, the drivers must be enabled to hold
-	// the position
-	stepper_enable(true);
-
 	// if the state is stop, we need to check if there are new trajectory
 	// targets to start moving
-	if (current_state == STATE_STOP) {
-		// if the trajectory buffer is empty, just return
-		if (use_next_target_point() == false)
-			return true;
-		// and switch to the moving state
+	if (use_next_target_point() == true)
 		current_state = STATE_MOVING;
+}
+
+static void handle_homing_state(int *step)
+{
+	// we actually only want to produce a step every "homing_ints_per_step"
+	// interrupt counts
+	static int divider = 0;
+
+	divider++;
+	if (divider < homing_ints_per_step)
+		return;
+	divider = 0;
+
+	// if both left and right axis are already homed, home the middle axis
+	if (hs_axis[AXIS_LEFT].is_done() && hs_axis[AXIS_RIGHT].is_done()) {
+		step[AXIS_MIDDLE] = hs_axis[AXIS_MIDDLE].get_step(AXIS_MIDDLE);
+		if (!hs_axis[AXIS_MIDDLE].is_done())
+			return;
+	} else {
+		step[AXIS_LEFT] = hs_axis[AXIS_LEFT].get_step(AXIS_LEFT);
+		step[AXIS_RIGHT] = hs_axis[AXIS_RIGHT].get_step(AXIS_RIGHT);
+		return;
 	}
 
+	// at the end of the homing sequence set current step position to zero
+	// on all axis and set the state to stop
+	for (int i = 0; i < AXIS_COUNT; i++) {
+		axis_states[i].step = 0;
+		axis_states[i].angle = 0;
+		axis_states[i].speed = 0;
+	}
+
+	current_state = STATE_STOP;
+}
+
+static void handle_moving_state(int *step)
+{
 	// compute the current "t" in the current spline
 	float t = move_dt * dt_count;
 
 	// if we have finished, update the current state and move to the next
 	// target point if there is one
 	if (t > 1.0) {
-		for (int i = 0; i < 3; i++)
+		for (int i = 0; i < AXIS_COUNT; i++)
 			axis_states[i].speed = end_speed[i];
 
 		// if the trajectory buffer is empty, then stop
@@ -277,17 +367,16 @@ static bool timer_handler(struct repeating_timer *dummy)
 			// wasn't already, then this is a "violent" stop.
 			// Ideally the last target in a trajectory will set the
 			// speed to zero smoothly
-			for (int i = 0; i < 3; i++)
+			for (int i = 0; i < AXIS_COUNT; i++)
 				axis_states[i].speed = 0.0;
-			return true;
+			return;
 		}
 		// set "t" to zero now that we have a new spline
 		t = 0;
 	}
 
 	// update each axis
-	int step = 0;
-	for (int i = 0; i < 3; i++) {
+	for (int i = 0; i < AXIS_COUNT; i++) {
 		// compute the spline position for the current time
 		axis_states[i].angle = splines[i].compute(t);
 
@@ -297,98 +386,91 @@ static bool timer_handler(struct repeating_timer *dummy)
 		// update direction pins first, as the dir pins need to be set
 		// 200ns before the step pins
 		if (wanted_step > axis_states[i].step) {
-			set_stepper_dir(i, true);
-			axis_states[i].step++;
-			step |= 1 << i;
+			step[i] = 1;
 		} else if (wanted_step < axis_states[i].step) {
-			set_stepper_dir(i, false);
-			axis_states[i].step--;
-			step |= 1 << i;
+			step[i] = -1;
 		}
+	}
+
+	// update the interrupt count
+	dt_count++;
+}
+
+
+static bool timer_handler(struct repeating_timer *dummy)
+{
+	// array that stores the steps computed by the state handling code
+	int step[AXIS_COUNT];
+
+	// avoid compiler warning
+	(void) dummy;
+
+	// debug the time spent in interrupt function by toggling a pin on enter
+	// and exit
+	class dummy_t {
+	public:
+		dummy_t() { digitalWrite(PIN_HEADER_27, 1); }
+		~dummy_t() { digitalWrite(PIN_HEADER_27, 0); }
+	};
+	dummy_t dummy_pin;
+
+	// start by setting all step pins to zero to end a step pulse that may
+	// have been started on a previous call
+	for (int i = 0; i < AXIS_COUNT; i++)
+		write_step_pin(i, 0);
+
+	// set all steps to zero by default so that state handlers only have to
+	// set the step if they want to move
+	memset(step, 0, AXIS_COUNT * sizeof(step[0]));
+
+	// run the appropriate code for each state
+	switch (current_state) {
+		case STATE_STOP: handle_stop_state(step); break;
+		case STATE_HOMING: handle_homing_state(step); break;
+		case STATE_MOVING: handle_moving_state(step); break;
+	}
+
+	// whether we are stopped or moving, the drivers must be enabled to hold
+	// the position (unless we create a "relaxed" state)
+	stepper_enable(true);
+
+	// set the dir pins and update the step counts
+	for (int i = 0; i < AXIS_COUNT; i++) {
+		set_stepper_dir(i, step[i] > 0);
+		axis_states[i].step += step[i];
 	}
 
 	// if there are no pins that need stepping, we don't have to run the
 	// stepping code
-	if (step != 0) {
+	if (step[AXIS_LEFT] != 0 || step[AXIS_MIDDLE] != 0 || step[AXIS_RIGHT] != 0) {
 		// make sure direction pins are set at least 200ns before the
 		// step
 		busy_wait_us_32(1);
 
 		// step axis that need stepping
-		for (int i = 0; i < 3; i++)
-			if (step & (1 << i))
+		for (int i = 0; i < AXIS_COUNT; i++)
+			if (step[i] != 0)
 				write_step_pin(i, 1);
 	}
-
-	// update the interrupt count
-	dt_count++;
 
 	return true;
 }
 
 
-// do one step, currently at ~1000Hz (take 1ms to do one step)
-static void home_one_step(int axis)
-{
-	write_step_pin(axis, 1);
-	sleep_us(100);
-	write_step_pin(axis, 0);
-	sleep_us(900);
-}
-
-static void home_single_axis(int axis)
-{
-	// move in the negative direction until it finds the home pin
-	set_stepper_dir(axis, false);
-	while (!get_home_pin_state(axis))
-		home_one_step(axis);
-
-	// once it finds the home pin, continue moving in the negative direction
-	// counting steps to know how long it takes to go across the pin. The
-	// "count < 20" condition is to avoid returning immediately if there is
-	// a small glitch in the signal
-	int count = 0;
-	while (get_home_pin_state(axis) || count < 20) {
-		home_one_step(axis);
-		count++;
-	}
-
-	// now that we moved across the pin, go back half the size of the pin to
-	// mark the center of the pin as the zero angle
-	set_stepper_dir(axis, true);
-	for (int i = 0; i < count / 2; i++)
-		home_one_step(axis);
-}
-
 static void home_all(void)
 {
+	// reset homing states for all axis
+	for (homing_substate_t &hs: hs_axis)
+		hs.reset();
+
 	// change the current state to "homing" so that the interrupt control
 	// routine does not interfere with the homing sequence
 	current_state = STATE_HOMING;
-
-	// home each axis independently
-	home_single_axis(AXIS_RIGHT);
-	home_single_axis(AXIS_LEFT);
-	//home_single_axis(AXIS_MIDDLE);
-
-	// set current step position to zero on all axis
-	for (int i = 0; i < 3; i++) {
-		axis_states[i].step = 0;
-		axis_states[i].angle = 0;
-		axis_states[i].speed = 0;
-	}
-
-	// add a target to the buffer so that we always have a last target
-	// position to use to construct trajectories
-	add_target_point((target_t) {{{0, 0}, {0, 0}, {0, 0}}, 0.001});
-
-	// ste the state to stop so that the main timer routine takes over
-	current_state = STATE_STOP;
 }
 
 
 struct pt3d_t { float x, y, z; };
-struct angle3_t { float t[3]; bool good; };
+struct angle3_t { float t[AXIS_COUNT]; bool good; };
 
 static float sqr(float x)
 {
@@ -479,7 +561,7 @@ static void add_target_point_IK(const pt3d_t &target, float speed)
 
 	target_t new_target;
 	new_target.time = time;
-	for (int i = 0; i < 3; i++) {
+	for (int i = 0; i < AXIS_COUNT; i++) {
 		new_target.axis[i].angle = ang_tgt.t[i];
 		new_target.axis[i].speed = (ang_tgt.t[i] - tgt.axis[i].angle) / time;
 	}
@@ -540,6 +622,10 @@ void setup(void)
 
 	// home all axis
 	home_all();
+
+	// add a target to the buffer so that we always have a last target
+	// position to use to construct trajectories
+	add_target_point((target_t) {{{0, 0}, {0, 0}, {0, 0}}, 0.001});
 
 	// go to an initial target position
 
