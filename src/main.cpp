@@ -184,7 +184,7 @@ struct homing_substate_t {
 					phase = 2;
 				break;
 			case 2:
-				ret = -1;
+				ret = 1;
 				sensor_count++;
 				if (!get_home_pin_state(axis)) {
 					if (sensor_count > 20)
@@ -192,7 +192,7 @@ struct homing_substate_t {
 				}
 				break;
 			case 3:
-				ret = 1;
+				ret = -1;
 				step_count++;
 				if (step_count >= sensor_count / 2)
 					phase = 4;
@@ -307,7 +307,7 @@ static bool use_next_target_point(void)
 	move_dt = (1.0 / INTERRUPT_FREQ) / tgt.time;
 
 	// move to the next entry after consuming this one
-	tb_out++;
+	tb_out = tb_out + 1;
 
 	return true;
 }
@@ -662,5 +662,6 @@ void loop(void)
 	if (now - last > 20'000) {
 		last = now;
 		Serial.printf("state %d, in %d, out %d\n", current_state, tb_in, tb_out);
+		//Serial.printf("%d %d %d\n", hs_axis[0].phase, hs_axis[1].phase, hs_axis[2].phase);
 	}
 }
