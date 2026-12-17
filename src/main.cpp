@@ -5,9 +5,10 @@
 // x - move homing to interrupt:
 //    x - home both LEFT and RIGHT simultaneously
 //    x - home MIDDLE after that
-// - change the axis angles to follow cartesian right hand rotation directions
-//   - change directions appropriately
-//   - change the zero reference to be the horizontal angle (the homing position will be some calibrated angle)
+// x - change the axis angles to follow cartesian right hand rotation directions
+//   x - change directions appropriately
+//   x - change the zero reference to be the horizontal angle (the homing position will be some calibrated angle)
+//   - check the direction of the middle axis
 // - fix speed in the add target IK version
 // - publish on github
 
@@ -78,6 +79,10 @@ static const float homing_speed = 0.5;
 // interrupts per step that produces the desired homing speed
 static const int homing_ints_per_step = (INTERRUPT_FREQ / (steps_per_radian * homing_speed)) + 0.5;
 
+// homing angles in radians
+static const float home_left_angle = radians(24 + 90);
+static const float home_middle_angle = 0;
+static const float home_right_angle = radians(10);
 
 // -----------------------------------------------------------------------------
 // stepper hardware pin abstractions
@@ -86,9 +91,9 @@ static const int homing_ints_per_step = (INTERRUPT_FREQ / (steps_per_radian * ho
 static void set_stepper_dir(int axis, bool positive)
 {
 	switch (axis) {
-	case AXIS_LEFT: digitalWrite(PIN_DIR_L, positive); break;
-	case AXIS_MIDDLE: digitalWrite(PIN_DIR_M, positive); break;
-	case AXIS_RIGHT: digitalWrite(PIN_DIR_R, !positive); break;  // right motor is reversed
+	case AXIS_LEFT: digitalWrite(PIN_DIR_L, !positive); break;
+	case AXIS_MIDDLE: digitalWrite(PIN_DIR_M, !positive); break;
+	case AXIS_RIGHT: digitalWrite(PIN_DIR_R, positive); break;  // right motor is reversed
 	}
 }
 
@@ -164,7 +169,7 @@ struct homing_substate_t {
 		switch (phase) {
 			case 0:
 				// move forward until getting out of the marker
-				ret = 1;
+				ret = -1;
 				if (!get_home_pin_state(axis)) {
 					// give a little slack to avoid spurious
 					// signals to trigger a state change
@@ -174,12 +179,12 @@ struct homing_substate_t {
 				}
 				break;
 			case 1:
-				ret = -1;
+				ret = 1;
 				if (get_home_pin_state(axis))
 					phase = 2;
 				break;
 			case 2:
-				ret = 1;
+				ret = -1;
 				sensor_count++;
 				if (!get_home_pin_state(axis)) {
 					if (sensor_count > 20)
@@ -187,7 +192,7 @@ struct homing_substate_t {
 				}
 				break;
 			case 3:
-				ret = -1;
+				ret = 1;
 				step_count++;
 				if (step_count >= sensor_count / 2)
 					phase = 4;
@@ -338,14 +343,19 @@ static void handle_homing_state(int *step)
 		return;
 	}
 
-	// at the end of the homing sequence set current step position to zero
-	// on all axis and set the state to stop
+	// at the end of the homing sequence set current angle to their home
+	// values on all axis and set the step count accordingly
+	axis_states[AXIS_LEFT].angle = home_left_angle;
+	axis_states[AXIS_MIDDLE].angle = home_middle_angle;
+	axis_states[AXIS_RIGHT].angle = home_right_angle;
+
 	for (int i = 0; i < AXIS_COUNT; i++) {
-		axis_states[i].step = 0;
-		axis_states[i].angle = 0;
+		axis_states[i].step = axis_states[i].angle * steps_per_radian;
 		axis_states[i].speed = 0;
 	}
 
+	// set the state to stop after homing. If there are trajectory points,
+	// it will change to moving in the next interrupt
 	current_state = STATE_STOP;
 }
 
@@ -436,8 +446,10 @@ static bool timer_handler(struct repeating_timer *dummy)
 
 	// set the dir pins and update the step counts
 	for (int i = 0; i < AXIS_COUNT; i++) {
-		set_stepper_dir(i, step[i] > 0);
-		axis_states[i].step += step[i];
+		if (step[i] != 0) {
+			set_stepper_dir(i, step[i] > 0);
+			axis_states[i].step += step[i];
+		}
 	}
 
 	// if there are no pins that need stepping, we don't have to run the
@@ -477,15 +489,12 @@ static float sqr(float x)
 	return x * x;
 }
 
-
 static void test_good(float &value, float min, float max, bool &good)
 {
 	if (value > max) {
 		value = max;
 		good = false;
-		return;
-	}
-	if (value < min) {
+	} else if (value < min) {
 		value = min;
 		good = false;
 	}
@@ -511,17 +520,13 @@ static angle3_t IK(const pt3d_t &pt3d)
 	float i1 = acosf(cos_value);
 
 	ret.t[AXIS_LEFT] = i1 + angle_pt3d;
+	test_good(ret.t[AXIS_LEFT], radians(-30), home_left_angle, ret.good);
 
 	float joint_z = sin(ret.t[AXIS_LEFT]) * arm_length;
 	float joint_d = cos(ret.t[AXIS_LEFT]) * arm_length;
 
 	ret.t[AXIS_RIGHT] = atan2(pt3d.z - joint_z, d - joint_d);
-
-	ret.t[AXIS_LEFT] = radians(24 + 90) - ret.t[AXIS_LEFT];
-	test_good(ret.t[AXIS_LEFT], 0.0, radians(94+24+30), ret.good);
-
-	ret.t[AXIS_RIGHT] = radians(10) - ret.t[AXIS_RIGHT];
-	test_good(ret.t[AXIS_RIGHT], 0.0, radians(45+10) + ret.t[AXIS_LEFT], ret.good);
+	test_good(ret.t[AXIS_RIGHT], ret.t[AXIS_LEFT] - (home_left_angle + radians(45)), home_right_angle, ret.good);
 
 	return ret;
 }
@@ -530,10 +535,8 @@ static pt3d_t DK(const angle3_t &angle3)
 {
 	pt3d_t ret;
 
-	float angL = radians(24 + 90) - angle3.t[AXIS_LEFT];
-	float angR = radians(10) - angle3.t[AXIS_RIGHT];
-
-	angle3.t[AXIS_MIDDLE];
+	float angL = angle3.t[AXIS_LEFT];
+	float angR = angle3.t[AXIS_RIGHT];
 
 	float d = (cos(angL) + cos(angR)) * arm_length;
 
@@ -625,7 +628,7 @@ void setup(void)
 
 	// add a target to the buffer so that we always have a last target
 	// position to use to construct trajectories
-	add_target_point((target_t) {{{0, 0}, {0, 0}, {0, 0}}, 0.001});
+	add_target_point((target_t) {{{home_left_angle, 0}, {home_middle_angle, 0}, {home_right_angle, 0}}, 0.001});
 
 	// go to an initial target position
 
