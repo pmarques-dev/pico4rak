@@ -1,5 +1,7 @@
 #include <Arduino.h>
 #include "RPi_Pico_TimerInterrupt.h"
+#include <VectorXf.h>
+
 
 //TODO:
 // x - move homing to interrupt:
@@ -8,7 +10,7 @@
 // x - change the axis angles to follow cartesian right hand rotation directions
 //   x - change directions appropriately
 //   x - change the zero reference to be the horizontal angle (the homing position will be some calibrated angle)
-//   - check the direction of the middle axis
+//   x - check the direction of the middle axis
 // - fix speed in the add target IK version
 // - publish on github
 
@@ -273,6 +275,88 @@ static void add_target_point(const target_t &t)
 	tb_in++;
 }
 
+
+
+
+// -----------------------------------------------------------------------------
+//     direct / inverse kinematics conversions
+
+struct angle3_t { float t[AXIS_COUNT]; bool good; };
+
+static float sqr(float x)
+{
+	return x * x;
+}
+
+static void saturate(float &value, float min, float max, bool &good)
+{
+	if (value > max) {
+		value = max;
+		good = false;
+	} else if (value < min) {
+		value = min;
+		good = false;
+	}
+}
+
+const float arm_length = 0.15;
+
+static angle3_t IK(const Vec3f &pt3d)
+{
+	angle3_t ret;
+
+	ret.good = true;
+
+	ret.t[AXIS_MIDDLE] = atan2f(pt3d.y, pt3d.x);
+
+	float d = sqrtf(sqr(pt3d.x) + sqr(pt3d.y));
+	float dz = sqrtf(sqr(d) + sqr(pt3d.z));
+
+	float angle_pt3d = atan2f(pt3d.z, d);
+
+	float cos_value = dz / (2 * arm_length);
+	saturate(cos_value, -1.0, 1.0, ret.good);
+	float i1 = acosf(cos_value);
+
+	ret.t[AXIS_LEFT] = i1 + angle_pt3d;
+	saturate(ret.t[AXIS_LEFT], radians(-30), home_left_angle, ret.good);
+
+#if 0
+	cos_value = (2 * sqr(arm_length) - sqr(dz)) / (2 * sqr(arm_length));
+	saturate(cos_value, -1.0, 1.0, ret.good);
+	i1 = acosf(cos_value);
+	ret.t[AXIS_RIGHT] = i1 + ret.t[AXIS_LEFT] - M_PI;
+#else
+	float joint_z = sin(ret.t[AXIS_LEFT]) * arm_length;
+	float joint_d = cos(ret.t[AXIS_LEFT]) * arm_length;
+
+	ret.t[AXIS_RIGHT] = atan2(pt3d.z - joint_z, d - joint_d);
+#endif
+	saturate(ret.t[AXIS_RIGHT], ret.t[AXIS_LEFT] - (home_left_angle + radians(45)), home_right_angle, ret.good);
+
+	return ret;
+}
+
+static Vec3f DK(const angle3_t &angle3)
+{
+	float sl, cl, sr, cr, sm, cm;
+	Vec3f ret;
+
+	sincosf(angle3.t[AXIS_LEFT], &sl, &cl);
+	sincosf(angle3.t[AXIS_MIDDLE], &sm, &cm);
+	sincosf(angle3.t[AXIS_RIGHT], &sr, &cr);
+
+	float d = (cl + cr) * arm_length;
+
+	ret.x = cm * d;
+	ret.y = sm * d;
+	ret.z = (sl + sr) * arm_length;
+
+	return ret;
+}
+
+
+
 // -----------------------------------------------------------------------------
 
 
@@ -481,92 +565,14 @@ static void home_all(void)
 }
 
 
-struct pt3d_t { float x, y, z; };
-struct angle3_t { float t[AXIS_COUNT]; bool good; };
-
-static float sqr(float x)
-{
-	return x * x;
-}
-
-static void test_good(float &value, float min, float max, bool &good)
-{
-	if (value > max) {
-		value = max;
-		good = false;
-	} else if (value < min) {
-		value = min;
-		good = false;
-	}
-}
-
-const float arm_length = 0.15;
-
-static angle3_t IK(const pt3d_t &pt3d)
-{
-	angle3_t ret;
-
-	ret.good = true;
-
-	ret.t[AXIS_MIDDLE] = atan2f(pt3d.y, pt3d.x);
-
-	float d = sqrtf(sqr(pt3d.x) + sqr(pt3d.y));
-	float dz = sqrtf(sqr(d) + sqr(pt3d.z));
-
-	float angle_pt3d = atan2f(pt3d.z, d);
-
-	float cos_value = dz / (2 * arm_length);
-	test_good(cos_value, -1.0, 1.0, ret.good);
-	float i1 = acosf(cos_value);
-
-	ret.t[AXIS_LEFT] = i1 + angle_pt3d;
-	test_good(ret.t[AXIS_LEFT], radians(-30), home_left_angle, ret.good);
-
-#if 0
-	cos_value = (2 * sqr(arm_length) - sqr(dz)) / (2 * sqr(arm_length));
-	test_good(cos_value, -1.0, 1.0, ret.good);
-	i1 = acosf(cos_value);
-	ret.t[AXIS_RIGHT] = i1 + ret.t[AXIS_LEFT] - M_PI;
-#else
-	float joint_z = sin(ret.t[AXIS_LEFT]) * arm_length;
-	float joint_d = cos(ret.t[AXIS_LEFT]) * arm_length;
-
-	ret.t[AXIS_RIGHT] = atan2(pt3d.z - joint_z, d - joint_d);
-#endif
-	test_good(ret.t[AXIS_RIGHT], ret.t[AXIS_LEFT] - (home_left_angle + radians(45)), home_right_angle, ret.good);
-
-	return ret;
-}
-
-static pt3d_t DK(const angle3_t &angle3)
-{
-	float sl, cl, sr, cr, sm, cm;
-	pt3d_t ret;
-
-	sincosf(angle3.t[AXIS_LEFT], &sl, &cl);
-	sincosf(angle3.t[AXIS_MIDDLE], &sm, &cm);
-	sincosf(angle3.t[AXIS_RIGHT], &sr, &cr);
-
-	float d = (cl + cr) * arm_length;
-
-	ret.x = cm * d;
-	ret.y = sm * d;
-	ret.z = (sl + sr) * arm_length;
-
-	return ret;
-}
-
-
-static void add_target_point_IK(const pt3d_t &target, float speed)
+static void add_target_point_IK(const Vec3f &target, float speed)
 {
 	target_t &tgt = target_buffer[(tb_in - 1) & (MAX_TARGETS - 1)];
 
 	angle3_t last_angle = {{ tgt.axis[0].angle, tgt.axis[1].angle, tgt.axis[2].angle }};
-	pt3d_t start = DK(last_angle);
+	Vec3f start = DK(last_angle);
 
-	float dist = sqrtf(sqr(target.x - start.x) + sqr(target.y - start.y) + sqr(target.z - start.z));
-
-	float time = dist / speed;
+	float time = target.distance(start) / speed;
 
 	angle3_t ang_tgt = IK(target);
 
@@ -644,7 +650,7 @@ void setup(void)
 	// Also move the horizontal axis to 0.1 radians to make it easier to
 	// home later
 	//add_target_point((target_t) {{{0.5, 0}, {0.3, 0}, {0.3, 0}}, 2});
-	add_target_point_IK((pt3d_t) { 0.15, 0, 0 }, 0.05);
+	add_target_point_IK(Vec3f(0.15, 0, 0), 0.05);
 }
 
 
@@ -658,9 +664,9 @@ void loop(void)
 		//for (int i = 0; i < 20; i++)
 		//	add_target_point_IK((pt3d_t) { 0.15f, 0, 0.1f - 0.005f * (i+1) }, (i == 19) ? 0.0f : 0.05f);
 		for (int i = 0; i < 20; i++)
-			add_target_point_IK((pt3d_t) { 0.15f, 0, 0.005f * i }, 0.05f);
+			add_target_point_IK(Vec3f(0.15f, 0, 0.005f * i), 0.05f);
 		for (int i = 0; i < 20; i++)
-			add_target_point_IK((pt3d_t) { 0.15f, 0, 0.1f - 0.005f * i }, 0.05f);
+			add_target_point_IK(Vec3f(0.15f, 0, 0.1f - 0.005f * i), 0.05f);
 	}
 
 	static u32_t last;
