@@ -3,19 +3,6 @@
 #include <VectorXf.h>
 
 
-//TODO:
-// x - move homing to interrupt:
-//    x - home both LEFT and RIGHT simultaneously
-//    x - home MIDDLE after that
-// x - change the axis angles to follow cartesian right hand rotation directions
-//   x - change directions appropriately
-//   x - change the zero reference to be the horizontal angle (the homing position will be some calibrated angle)
-//   x - check the direction of the middle axis
-// - fix speed in the add target IK version
-// - publish on github
-
-
-
 // main timer function frequency. Must produce a period that is an integer
 // number of micro-seconds, e.g., 20'000 is fine (50us) but 30'000 is not
 // (33.333us)
@@ -131,12 +118,13 @@ static void stepper_enable(bool enable)
 
 // structure to store all the axis states. It's guaranteed to be up to date when
 // it reaches a target ("step" and "angle" are continuously updated, though)
-struct axis_state_t {
-	int step;
-	float angle;
-	float speed;
+struct arm_state_t {
+	int step[AXIS_COUNT];
+	Vec3f pos;
+	Vec3f speed;
 };
-static axis_state_t axis_states[AXIS_COUNT];
+static arm_state_t arm_state;
+
 
 // high level state
 static volatile robot_state_t current_state = STATE_STOP;
@@ -230,15 +218,15 @@ public:
 	}
 };
 
-// when we are moving we have one spline per axis
-static spline_t splines[AXIS_COUNT];
+// when we are moving we have one spline per cartesian axis
+static spline_t splines[3];
 // number of timer interrupts we already ran for this segment
 static int dt_count;
 // time advance per timer interrupt in [0..1] units, NOT seconds
 static float move_dt;
-// final speed of the segment in rad/s to be used as the start speed of the next
+// final speed of the segment in m/s to be used as the start speed of the next
 // segment in the trajectory
-static float end_speed[AXIS_COUNT];
+static Vec3f end_speed;
 
 // -----------------------------------------------------------------------------
 //     trajectory buffer
@@ -246,12 +234,9 @@ static float end_speed[AXIS_COUNT];
 // trajectory midpoint definition. These structures can be used to both set a
 // new point and stored already parsed information for the interrupt routine
 
-struct target_single_t {
-	float angle;	// target angle in radians
-	float speed;	// target speed in rad/s
-};
 struct target_t {
-	target_single_t axis[AXIS_COUNT];  // per axis targets
+	Vec3f point;	// 3D target coord
+	Vec3f speed;	// 3D target speed vector at that position
 	float time;	// time in seconds to get to the target point
 };
 
@@ -274,8 +259,6 @@ static void add_target_point(const target_t &t)
 	target_buffer[tb_in & (MAX_TARGETS - 1)] = t;
 	tb_in++;
 }
-
-
 
 
 // -----------------------------------------------------------------------------
@@ -327,8 +310,10 @@ static angle3_t IK(const Vec3f &pt3d)
 	i1 = acosf(cos_value);
 	ret.t[AXIS_RIGHT] = i1 + ret.t[AXIS_LEFT] - M_PI;
 #else
-	float joint_z = sin(ret.t[AXIS_LEFT]) * arm_length;
-	float joint_d = cos(ret.t[AXIS_LEFT]) * arm_length;
+	float joint_z, joint_d;
+	sincosf(ret.t[AXIS_LEFT], &joint_z, &joint_d);
+	joint_z *= arm_length;
+	joint_d *= arm_length;
 
 	ret.t[AXIS_RIGHT] = atan2(pt3d.z - joint_z, d - joint_d);
 #endif
@@ -356,9 +341,7 @@ static Vec3f DK(const angle3_t &angle3)
 }
 
 
-
 // -----------------------------------------------------------------------------
-
 
 // timer interrupt that controls the stepper motors
 static RPI_PICO_Timer ITimer1(1);
@@ -374,18 +357,19 @@ static bool use_next_target_point(void)
 
 	// update all the splines for this next trajectory, starting at the
 	// current state and finishing at the target point
-	for (int i = 0; i < AXIS_COUNT; i++) {
-		float p0 = axis_states[i].angle;
-		float m0 = axis_states[i].speed * tgt.time;
-		float p1 = tgt.axis[i].angle;
-		float m1 = tgt.axis[i].speed * tgt.time;
+	for (int i = 0; i < 3; i++) {
+		float p0 = arm_state.pos.data[i];
+		float m0 = arm_state.speed.data[i] * tgt.time;
+		float p1 = tgt.point.data[i];
+		float m1 = tgt.speed.data[i] * tgt.time;
 
 		splines[i].set(p0, m0, p1, m1);
-
-		// save the end speed in rad/s to use later to update the state
-		// after finishing this segment
-		end_speed[i] = tgt.axis[i].speed;
 	}
+
+	// save the end speed in m/s to use later to update the state after
+	// finishing this segment
+	end_speed = tgt.speed;
+
 	// update the timing variables
 	dt_count = 0;
 	move_dt = (1.0 / INTERRUPT_FREQ) / tgt.time;
@@ -429,14 +413,11 @@ static void handle_homing_state(int *step)
 
 	// at the end of the homing sequence set current angle to their home
 	// values on all axis and set the step count accordingly
-	axis_states[AXIS_LEFT].angle = home_left_angle;
-	axis_states[AXIS_MIDDLE].angle = home_middle_angle;
-	axis_states[AXIS_RIGHT].angle = home_right_angle;
-
-	for (int i = 0; i < AXIS_COUNT; i++) {
-		axis_states[i].step = axis_states[i].angle * steps_per_radian;
-		axis_states[i].speed = 0;
-	}
+	angle3_t home = { home_left_angle, home_middle_angle, home_right_angle };
+	arm_state.pos = DK(home);
+	arm_state.speed = Vec3f::zero();
+	for (int i = 0; i < AXIS_COUNT; i++)
+		arm_state.step[i] = home.t[i] * steps_per_radian;
 
 	// set the state to stop after homing. If there are trajectory points,
 	// it will change to moving in the next interrupt
@@ -451,8 +432,7 @@ static void handle_moving_state(int *step)
 	// if we have finished, update the current state and move to the next
 	// target point if there is one
 	if (t > 1.0) {
-		for (int i = 0; i < AXIS_COUNT; i++)
-			axis_states[i].speed = end_speed[i];
+		arm_state.speed = end_speed;
 
 		// if the trajectory buffer is empty, then stop
 		if (use_next_target_point() == false) {
@@ -461,27 +441,30 @@ static void handle_moving_state(int *step)
 			// wasn't already, then this is a "violent" stop.
 			// Ideally the last target in a trajectory will set the
 			// speed to zero smoothly
-			for (int i = 0; i < AXIS_COUNT; i++)
-				axis_states[i].speed = 0.0;
+			arm_state.speed = Vec3f::zero();
 			return;
 		}
 		// set "t" to zero now that we have a new spline
 		t = 0;
 	}
 
-	// update each axis
-	for (int i = 0; i < AXIS_COUNT; i++) {
-		// compute the spline position for the current time
-		axis_states[i].angle = splines[i].compute(t);
+	// update each cartesian axis from the spline for the current time
+	Vec3f cur_pos;
+	for (int i = 0; i < 3; i++)
+		cur_pos.data[i] = splines[i].compute(t);
 
+	// use inverse kinematics to determine the current angles
+	angle3_t cur_angle = IK(cur_pos);
+
+	for (int i = 0; i < AXIS_COUNT; i++) {
 		// convert to integer step position
-		int wanted_step = round(axis_states[i].angle * steps_per_radian);
+		int wanted_step = round(cur_angle.t[i] * steps_per_radian);
 
 		// update direction pins first, as the dir pins need to be set
 		// 200ns before the step pins
-		if (wanted_step > axis_states[i].step) {
+		if (wanted_step > arm_state.step[i]) {
 			step[i] = 1;
-		} else if (wanted_step < axis_states[i].step) {
+		} else if (wanted_step < arm_state.step[i]) {
 			step[i] = -1;
 		}
 	}
@@ -532,7 +515,7 @@ static bool timer_handler(struct repeating_timer *dummy)
 	for (int i = 0; i < AXIS_COUNT; i++) {
 		if (step[i] != 0) {
 			set_stepper_dir(i, step[i] > 0);
-			axis_states[i].step += step[i];
+			arm_state.step[i] += step[i];
 		}
 	}
 
@@ -563,29 +546,6 @@ static void home_all(void)
 	// routine does not interfere with the homing sequence
 	current_state = STATE_HOMING;
 }
-
-
-static void add_target_point_IK(const Vec3f &target, float speed)
-{
-	target_t &tgt = target_buffer[(tb_in - 1) & (MAX_TARGETS - 1)];
-
-	angle3_t last_angle = {{ tgt.axis[0].angle, tgt.axis[1].angle, tgt.axis[2].angle }};
-	Vec3f start = DK(last_angle);
-
-	float time = target.distance(start) / speed;
-
-	angle3_t ang_tgt = IK(target);
-
-	target_t new_target;
-	new_target.time = time;
-	for (int i = 0; i < AXIS_COUNT; i++) {
-		new_target.axis[i].angle = ang_tgt.t[i];
-		new_target.axis[i].speed = (ang_tgt.t[i] - tgt.axis[i].angle) / time;
-	}
-
-	add_target_point(new_target);
-}
-
 
 void setup(void)
 {
@@ -642,31 +602,20 @@ void setup(void)
 
 	// add a target to the buffer so that we always have a last target
 	// position to use to construct trajectories
-	add_target_point((target_t) {{{home_left_angle, 0}, {home_middle_angle, 0}, {home_right_angle, 0}}, 0.001});
+	add_target_point({DK({{ home_left_angle, home_middle_angle, home_right_angle }}), Vec3f::zero(), 2.0f});
 
 	// go to an initial target position
-
-	// move left axis to 0.5 radians in 2 seconds (end with zero speed).
-	// Also move the horizontal axis to 0.1 radians to make it easier to
-	// home later
-	//add_target_point((target_t) {{{0.5, 0}, {0.3, 0}, {0.3, 0}}, 2});
-	add_target_point_IK(Vec3f(0.15, 0, 0), 0.05);
+	add_target_point({Vec3f(0.15f, 0.0f, 0.0f), Vec3f::zero(), 2.0f});
 }
 
 
 void loop(void)
 {
-	// if there is space in the buffer, add targets to move the left axis
-	// between 0.5 and 0.25 radians, setting the speed to zero at each end
-	if (target_buffer_free_slots() >= 41) {
-		//for (int i = 0; i < 20; i++)
-		//	add_target_point_IK((pt3d_t) { 0.15f, 0, 0.005f * (i+1) }, (i == 19) ? 0.0f : 0.05f);
-		//for (int i = 0; i < 20; i++)
-		//	add_target_point_IK((pt3d_t) { 0.15f, 0, 0.1f - 0.005f * (i+1) }, (i == 19) ? 0.0f : 0.05f);
-		for (int i = 0; i < 20; i++)
-			add_target_point_IK(Vec3f(0.15f, 0, 0.005f * i), 0.05f);
-		for (int i = 0; i < 20; i++)
-			add_target_point_IK(Vec3f(0.15f, 0, 0.1f - 0.005f * i), 0.05f);
+	// if there is space in the buffer, add targets to move the arm up and
+	// down by 10 cm, parallel to the Z axis in cartesian space
+	if (target_buffer_free_slots() >= 3) {
+		add_target_point({Vec3f(0.15f, 0.0f, 0.1f), Vec3f::zero(), 1.0f});
+		add_target_point({Vec3f(0.15f, 0.0f, 0.0f), Vec3f::zero(), 1.0f});
 	}
 
 	static u32_t last;
