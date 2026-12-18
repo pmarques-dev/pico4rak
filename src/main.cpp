@@ -522,10 +522,17 @@ static angle3_t IK(const pt3d_t &pt3d)
 	ret.t[AXIS_LEFT] = i1 + angle_pt3d;
 	test_good(ret.t[AXIS_LEFT], radians(-30), home_left_angle, ret.good);
 
+#if 0
+	cos_value = (2 * sqr(arm_length) - sqr(dz)) / (2 * sqr(arm_length));
+	test_good(cos_value, -1.0, 1.0, ret.good);
+	i1 = acosf(cos_value);
+	ret.t[AXIS_RIGHT] = i1 + ret.t[AXIS_LEFT] - M_PI;
+#else
 	float joint_z = sin(ret.t[AXIS_LEFT]) * arm_length;
 	float joint_d = cos(ret.t[AXIS_LEFT]) * arm_length;
 
 	ret.t[AXIS_RIGHT] = atan2(pt3d.z - joint_z, d - joint_d);
+#endif
 	test_good(ret.t[AXIS_RIGHT], ret.t[AXIS_LEFT] - (home_left_angle + radians(45)), home_right_angle, ret.good);
 
 	return ret;
