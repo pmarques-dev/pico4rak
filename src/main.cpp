@@ -448,12 +448,11 @@ static void handle_moving_state(int *step)
 	}
 
 	// update each cartesian axis from the spline for the current time
-	Vec3f cur_pos;
 	for (int i = 0; i < 3; i++)
-		cur_pos.data[i] = splines[i].compute(t);
+		arm_state.pos.data[i] = splines[i].compute(t);
 
 	// use inverse kinematics to determine the current angles
-	angle3_t cur_angle = IK(cur_pos);
+	angle3_t cur_angle = IK(arm_state.pos);
 
 	for (int i = 0; i < AXIS_COUNT; i++) {
 		// convert to integer step position
@@ -592,7 +591,7 @@ void setup(void)
 
 	// add a target to the buffer so that we always have a last target
 	// position to use to construct trajectories
-	add_target_point({DK({{ home_left_angle, home_middle_angle, home_right_angle }}), Vec3f::zero(), 2.0f});
+	add_target_point({DK({{ home_left_angle, home_middle_angle, home_right_angle }}), Vec3f::zero(), 0.1f});
 
 	// go to an initial target position
 	add_target_point({Vec3f(0.15f, 0.0f, 0.0f), Vec3f::zero(), 2.0f});
@@ -604,8 +603,8 @@ void loop(void)
 	// if there is space in the buffer, add targets to move the arm up and
 	// down by 10 cm, parallel to the Z axis in cartesian space
 	if (target_buffer_free_slots() >= 3) {
-		add_target_point({Vec3f(0.15f, 0.0f, 0.1f), Vec3f::zero(), 1.0f});
-		add_target_point({Vec3f(0.15f, 0.0f, 0.0f), Vec3f::zero(), 1.0f});
+		add_target_point({Vec3f(0.15f, 0.0f, 0.15f), Vec3f::zero(), 2.0f});
+		add_target_point({Vec3f(0.15f, 0.0f, 0.0f), Vec3f::zero(), 2.0f});
 	}
 
 	static u32_t last;
