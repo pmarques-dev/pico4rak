@@ -540,17 +540,18 @@ static angle3_t IK(const pt3d_t &pt3d)
 
 static pt3d_t DK(const angle3_t &angle3)
 {
+	float sl, cl, sr, cr, sm, cm;
 	pt3d_t ret;
 
-	float angL = angle3.t[AXIS_LEFT];
-	float angR = angle3.t[AXIS_RIGHT];
+	sincosf(angle3.t[AXIS_LEFT], &sl, &cl);
+	sincosf(angle3.t[AXIS_MIDDLE], &sm, &cm);
+	sincosf(angle3.t[AXIS_RIGHT], &sr, &cr);
 
-	float d = (cos(angL) + cos(angR)) * arm_length;
+	float d = (cl + cr) * arm_length;
 
-	ret.x = cos(angle3.t[AXIS_MIDDLE]) * d;
-	ret.y = sin(angle3.t[AXIS_MIDDLE]) * d;
-
-	ret.z = (sin(angL) + sin(angR)) * arm_length;
+	ret.x = cm * d;
+	ret.y = sm * d;
+	ret.z = (sl + sr) * arm_length;
 
 	return ret;
 }
