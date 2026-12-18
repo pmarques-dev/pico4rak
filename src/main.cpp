@@ -288,6 +288,7 @@ static angle3_t IK(const Vec3f &pt3d)
 {
 	angle3_t ret;
 
+	// default to good conversion, until something bad happens
 	ret.good = true;
 
 	ret.t[AXIS_MIDDLE] = atan2f(pt3d.y, pt3d.x);
@@ -295,13 +296,11 @@ static angle3_t IK(const Vec3f &pt3d)
 	float d = sqrtf(sqr(pt3d.x) + sqr(pt3d.y));
 	float dz = sqrtf(sqr(d) + sqr(pt3d.z));
 
-	float angle_pt3d = atan2f(pt3d.z, d);
-
 	float cos_value = dz / (2 * arm_length);
 	saturate(cos_value, -1.0, 1.0, ret.good);
 	float i1 = acosf(cos_value);
 
-	ret.t[AXIS_LEFT] = i1 + angle_pt3d;
+	ret.t[AXIS_LEFT] = i1 + atan2f(pt3d.z, d);;
 	saturate(ret.t[AXIS_LEFT], radians(-30), home_left_angle, ret.good);
 
 #if 0
@@ -476,29 +475,21 @@ static void handle_moving_state(int *step)
 
 static bool timer_handler(struct repeating_timer *dummy)
 {
+	// set a debug pin to debug the time spent in the interrupt routine
+	digitalWrite(PIN_HEADER_27, 1);
+
 	// array that stores the steps computed by the state handling code
 	int step[AXIS_COUNT];
 
 	// avoid compiler warning
 	(void) dummy;
 
-	// debug the time spent in interrupt function by toggling a pin on enter
-	// and exit
-	class dummy_t {
-	public:
-		dummy_t() { digitalWrite(PIN_HEADER_27, 1); }
-		~dummy_t() { digitalWrite(PIN_HEADER_27, 0); }
-	};
-	dummy_t dummy_pin;
-
 	// start by setting all step pins to zero to end a step pulse that may
-	// have been started on a previous call
-	for (int i = 0; i < AXIS_COUNT; i++)
+	// have been started on a previous call. Also clear the "step" array
+	for (int i = 0; i < AXIS_COUNT; i++) {
 		write_step_pin(i, 0);
-
-	// set all steps to zero by default so that state handlers only have to
-	// set the step if they want to move
-	memset(step, 0, AXIS_COUNT * sizeof(step[0]));
+		step[i] = 0;
+	}
 
 	// run the appropriate code for each state
 	switch (current_state) {
@@ -507,30 +498,29 @@ static bool timer_handler(struct repeating_timer *dummy)
 		case STATE_MOVING: handle_moving_state(step); break;
 	}
 
-	// whether we are stopped or moving, the drivers must be enabled to hold
-	// the position (unless we create a "relaxed" state)
-	stepper_enable(true);
-
 	// set the dir pins and update the step counts
+	bool have_steps = false;
 	for (int i = 0; i < AXIS_COUNT; i++) {
 		if (step[i] != 0) {
 			set_stepper_dir(i, step[i] > 0);
 			arm_state.step[i] += step[i];
+			have_steps = true;
 		}
 	}
 
-	// if there are no pins that need stepping, we don't have to run the
-	// stepping code
-	if (step[AXIS_LEFT] != 0 || step[AXIS_MIDDLE] != 0 || step[AXIS_RIGHT] != 0) {
-		// make sure direction pins are set at least 200ns before the
-		// step
+	// only run the stepping code if there are axis that need to be stepped
+	if (have_steps) {
+		// make sure dir pins are set at least 200ns before the step pins
 		busy_wait_us_32(1);
 
-		// step axis that need stepping
+		// step the axis that need stepping
 		for (int i = 0; i < AXIS_COUNT; i++)
 			if (step[i] != 0)
 				write_step_pin(i, 1);
 	}
+
+	// clear debug pin
+	digitalWrite(PIN_HEADER_27, 0);
 
 	return true;
 }
