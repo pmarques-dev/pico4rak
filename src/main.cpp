@@ -311,11 +311,13 @@ static angle3_t IK(const Vec3f &pt3d)
 	saturate(ret.t[AXIS_LEFT], radians(-30), home_left_angle, ret.good);
 
 #if 0
+	// measured to take 1.4us on a RP2350
 	cos_value = (2 * sqr(arm_length) - sqr(dz)) / (2 * sqr(arm_length));
 	saturate(cos_value, -1.0, 1.0, ret.good);
 	i1 = acosf(cos_value);
 	ret.t[AXIS_RIGHT] = i1 + ret.t[AXIS_LEFT] - M_PI;
 #else
+	// measured to take between 1.26 and 1.43 us on a RP2350
 	float joint_z, joint_d;
 	sincosf(ret.t[AXIS_LEFT], &joint_z, &joint_d);
 	joint_z *= arm_length;
@@ -463,7 +465,7 @@ static void handle_moving_state(int *step)
 
 	for (int i = 0; i < AXIS_COUNT; i++) {
 		// convert to integer step position
-		int wanted_step = round(cur_angle.t[i] * steps_per_radian);
+		int wanted_step = roundf(cur_angle.t[i] * steps_per_radian);
 
 		// update direction pins first, as the dir pins need to be set
 		// 200ns before the step pins
@@ -485,17 +487,15 @@ static bool timer_handler(struct repeating_timer *dummy)
 	digitalWrite(PIN_HEADER_27, 1);
 
 	// array that stores the steps computed by the state handling code
-	int step[AXIS_COUNT];
+	int step[AXIS_COUNT] = {};
 
 	// avoid compiler warning
 	(void) dummy;
 
-	// start by setting all step pins to zero to end a step pulse that may
-	// have been started on a previous call. Also clear the "step" array
-	for (int i = 0; i < AXIS_COUNT; i++) {
+	// start by setting all step pins to zero to possibly end a step pulse
+	// that may have been started on a previous call
+	for (int i = 0; i < AXIS_COUNT; i++)
 		write_step_pin(i, 0);
-		step[i] = 0;
-	}
 
 	// run the appropriate code for each state
 	switch (current_state) {
@@ -505,31 +505,25 @@ static bool timer_handler(struct repeating_timer *dummy)
 	}
 
 	// set the dir pins and update the step counts
-	bool have_steps = false;
 	bool need_pause = false;
 	for (int i = 0; i < AXIS_COUNT; i++) {
-		if (step[i] != 0) {
-			// we only need to pause before sending a step pulse if
-			// the direction actually changed, which it doesn't most
-			// of the time
-			need_pause |= set_stepper_dir(i, step[i] > 0);
-			arm_state.step[i] += step[i];
-			have_steps = true;
-		}
+		if (step[i] == 0)
+			continue;
+		// we only need to pause before sending a step pulse if the
+		// direction actually changed, which it doesn't most of the time
+		need_pause |= set_stepper_dir(i, step[i] > 0);
+		arm_state.step[i] += step[i];
 	}
 
-	// only run the stepping code if there are axis that need to be stepped
-	if (have_steps) {
-		// make sure dir pins are set at least 200ns before the step
-		// pins if some direction changed
-		if (need_pause)
-			busy_wait_us_32(1);
+	// make sure dir pins are set at least 200ns before the step pins if
+	// some direction changed
+	if (need_pause)
+		busy_wait_us_32(1);
 
-		// step the axis that need stepping
-		for (int i = 0; i < AXIS_COUNT; i++)
-			if (step[i] != 0)
-				write_step_pin(i, 1);
-	}
+	// step the axis that need stepping
+	for (int i = 0; i < AXIS_COUNT; i++)
+		if (step[i] != 0)
+			write_step_pin(i, 1);
 
 	// clear debug pin
 	digitalWrite(PIN_HEADER_27, 0);
