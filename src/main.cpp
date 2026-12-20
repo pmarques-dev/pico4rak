@@ -77,21 +77,28 @@ static const float home_right_angle = radians(-5);
 // stepper hardware pin abstractions
 
 // positive == true means move in the positive angle direction (home = 0.0 rads)
-static void set_stepper_dir(int axis, bool positive)
+static bool set_stepper_dir(int axis, bool positive)
 {
+	static int latest_dir[AXIS_COUNT] = { -1, -1, -1 };
+
+	if (positive == latest_dir[axis])
+		return false;
+	latest_dir[axis] = positive;
+
 	switch (axis) {
-	case AXIS_LEFT: digitalWrite(PIN_DIR_L, !positive); break;
-	case AXIS_MIDDLE: digitalWrite(PIN_DIR_M, !positive); break;
-	case AXIS_RIGHT: digitalWrite(PIN_DIR_R, positive); break;  // right motor is reversed
+		case AXIS_LEFT: digitalWrite(PIN_DIR_L, !positive); break;
+		case AXIS_MIDDLE: digitalWrite(PIN_DIR_M, !positive); break;
+		case AXIS_RIGHT: digitalWrite(PIN_DIR_R, positive); break;  // right motor is reversed
 	}
+	return true;
 }
 
 static void write_step_pin(int axis, int value)
 {
 	switch (axis) {
-	case AXIS_LEFT: digitalWrite(PIN_STEP_L, value); break;
-	case AXIS_MIDDLE: digitalWrite(PIN_STEP_M, value); break;
-	case AXIS_RIGHT: digitalWrite(PIN_STEP_R, value); break;
+		case AXIS_LEFT: digitalWrite(PIN_STEP_L, value); break;
+		case AXIS_MIDDLE: digitalWrite(PIN_STEP_M, value); break;
+		case AXIS_RIGHT: digitalWrite(PIN_STEP_R, value); break;
 	}
 }
 
@@ -99,9 +106,9 @@ static void write_step_pin(int axis, int value)
 static bool get_home_pin_state(int axis)
 {
 	switch (axis) {
-	case AXIS_LEFT: return digitalRead(PIN_SENS_L);
-	case AXIS_MIDDLE: return digitalRead(PIN_SENS_M);
-	case AXIS_RIGHT: return digitalRead(PIN_SENS_R);
+		case AXIS_LEFT: return digitalRead(PIN_SENS_L);
+		case AXIS_MIDDLE: return digitalRead(PIN_SENS_M);
+		case AXIS_RIGHT: return digitalRead(PIN_SENS_R);
 	}
 	return false;
 }
@@ -499,9 +506,13 @@ static bool timer_handler(struct repeating_timer *dummy)
 
 	// set the dir pins and update the step counts
 	bool have_steps = false;
+	bool need_pause = false;
 	for (int i = 0; i < AXIS_COUNT; i++) {
 		if (step[i] != 0) {
-			set_stepper_dir(i, step[i] > 0);
+			// we only need to pause before sending a step pulse if
+			// the direction actually changed, which it doesn't most
+			// of the time
+			need_pause |= set_stepper_dir(i, step[i] > 0);
 			arm_state.step[i] += step[i];
 			have_steps = true;
 		}
@@ -509,8 +520,10 @@ static bool timer_handler(struct repeating_timer *dummy)
 
 	// only run the stepping code if there are axis that need to be stepped
 	if (have_steps) {
-		// make sure dir pins are set at least 200ns before the step pins
-		busy_wait_us_32(1);
+		// make sure dir pins are set at least 200ns before the step
+		// pins if some direction changed
+		if (need_pause)
+			busy_wait_us_32(1);
 
 		// step the axis that need stepping
 		for (int i = 0; i < AXIS_COUNT; i++)
@@ -600,9 +613,12 @@ void setup(void)
 
 void loop(void)
 {
+	static int count = 0;
+
 	// if there is space in the buffer, add targets to move the arm up and
 	// down by 10 cm, parallel to the Z axis in cartesian space
-	if (target_buffer_free_slots() >= 3) {
+	if (target_buffer_free_slots() >= 3 && count < 5) {
+		count++;
 		add_target_point({Vec3f(0.15f, 0.0f, 0.10f), Vec3f::zero(), 2.0f});
 		add_target_point({Vec3f(0.15f, 0.0f, -0.05f), Vec3f::zero(), 2.0f});
 	}
