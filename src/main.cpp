@@ -69,9 +69,9 @@ static const float homing_speed = 0.5;
 static const int homing_ints_per_step = (INTERRUPT_FREQ / (steps_per_radian * homing_speed)) + 0.5;
 
 // homing angles in radians
-static const float home_left_angle = radians(24 + 90);
+static const float home_left_angle = radians(21 + 90);
 static const float home_middle_angle = 0;
-static const float home_right_angle = radians(10);
+static const float home_right_angle = radians(-5);
 
 // -----------------------------------------------------------------------------
 // stepper hardware pin abstractions
@@ -603,8 +603,8 @@ void loop(void)
 	// if there is space in the buffer, add targets to move the arm up and
 	// down by 10 cm, parallel to the Z axis in cartesian space
 	if (target_buffer_free_slots() >= 3) {
-		add_target_point({Vec3f(0.15f, 0.0f, 0.15f), Vec3f::zero(), 2.0f});
-		add_target_point({Vec3f(0.15f, 0.0f, 0.0f), Vec3f::zero(), 2.0f});
+		add_target_point({Vec3f(0.15f, 0.0f, 0.10f), Vec3f::zero(), 2.0f});
+		add_target_point({Vec3f(0.15f, 0.0f, -0.05f), Vec3f::zero(), 2.0f});
 	}
 
 	static u32_t last;
