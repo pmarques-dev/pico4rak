@@ -689,13 +689,31 @@ void loop(void)
 
 	// if there is space in the buffer, add waypoints to move the arm in a
 	// circle on the Y/Z axis (constant X), stopping at 6 o'clock
-	if (target_buffer_free_slots() >= 38 && count < 5) {
+	//if (target_buffer_free_slots() >= 38 && count < 5) {
+	//	count++;
+	//	for (int i = 0; i < 36; i++) {
+	//		float c, s, angle = radians((i + 1 - 9) * 10);
+	//		sincosf(angle, &s, &c);
+	//		add_waypoint(Vec3f(0.15f, c * 0.075f, s * 0.075f + 0.025f), 0.1, i == 35);
+	//	}
+	//}
+
+	// do a square in the air, either with all corners being final waypoints
+	// (go to zero speed and precisely stop there) or just being normal
+	// waypoints (the arm passes through there but an angle that smooths the
+	// trajectory)
+	if (target_buffer_free_slots() >= 8 && count < 10) {
 		count++;
-		for (int i = 0; i < 36; i++) {
-			float c, s, angle = radians((i + 1 - 9) * 10);
-			sincosf(angle, &s, &c);
-			add_waypoint(Vec3f(0.15f, c * 0.075f, s * 0.075f + 0.025f), 0.1, i == 35);
-		}
+
+		bool all_final = count & 1;
+		add_waypoint(Vec3f(0.15f, 0.075f, -0.05f), 0.5, all_final);
+		add_waypoint(Vec3f(0.15f, 0.075f, 0.1f), 1.0, all_final);
+		add_waypoint(Vec3f(0.15f, -0.075f, 0.1f), 1.0, all_final);
+		add_waypoint(Vec3f(0.15f, -0.075f, -0.05f), 1.0, all_final);
+		add_waypoint(Vec3f(0.15f, 0.0f, -0.05f), 0.6, true);
+
+		// just do a 2 second pause at the same spot
+		add_waypoint(Vec3f(0.15f, 0.0f, -0.05f), 2.0, true);
 	}
 
 	static u32_t last;
