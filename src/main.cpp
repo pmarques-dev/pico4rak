@@ -248,10 +248,14 @@ struct target_t {
 };
 
 // circular buffer to hold the next targets in the trajectory
-static const int MAX_TARGETS = 64;
+static const int MAX_TARGETS = 256;
 static target_t target_buffer[MAX_TARGETS];
 static uint32_t tb_in;
 static volatile uint32_t tb_out;
+
+// waypoint one entry buffer
+static Vec3f waypoint;
+static float waypoint_time;
 
 static int target_buffer_free_slots(void)
 {
@@ -259,12 +263,78 @@ static int target_buffer_free_slots(void)
 	return MAX_TARGETS - used;
 }
 
-static void add_target_point(const target_t &t)
+static bool internal_add_target_point(const target_t &t)
 {
 	if (target_buffer_free_slots() == 0)
-		return;
+		return false;
 	target_buffer[tb_in & (MAX_TARGETS - 1)] = t;
 	tb_in++;
+	return true;
+}
+
+// waypoint / final point trajectory definition functions
+
+// internal function to commit a waypoint when we have another point
+static bool commit_waypoint(const Vec3f &new_pt)
+{
+	// if there was no way point, the commit "succeeded"
+	if (waypoint_time == 0.0)
+		return true;
+
+	// get the last commited point in the trajectory (may be the current
+	// state if the robot arm is idle)
+	target_t &prev_target = target_buffer[(tb_in - 1) & (MAX_TARGETS - 1)];
+
+	// compute the average linear speed from that last point to the waypoint
+	float linear_speed = waypoint.distance(prev_target.point) / waypoint_time;
+	// and the direction from that last point to the next point (not the
+	// waypoint), to use for the direction of the speed vector on the
+	// waypoint
+	Vec3f direction = (new_pt - prev_target.point).normalize();
+
+	// compute the waypoint complete target structure
+	target_t wp_target;
+	wp_target.point = waypoint;
+	wp_target.speed = direction * linear_speed;
+	wp_target.time = waypoint_time;
+
+	// add it to the trajectory
+	if (internal_add_target_point(wp_target) == false)
+		return false;
+
+	// on success, mark the waypoint as empty now that it has been used
+	waypoint_time = 0.0f;
+	return true;
+}
+
+// add a waypoint in the trajectory. The speed vector at the waypoint is
+// computed automatically to produce a smooth trajectory. If "final" is true,
+// the speed is actually zero and the point is committed immediately
+static bool add_waypoint(const Vec3f &pt, float time, bool final = false)
+{
+	if (commit_waypoint(pt) == false)
+		return false;
+
+	if (!final) {
+		waypoint = pt;
+		waypoint_time = time;
+		return true;
+	}
+	target_t t;
+	t.point = pt;
+	t.speed = Vec3f::zero();
+	t.time = time;
+	return internal_add_target_point(t);
+}
+
+
+// add a trajectory point while specifying both the target point and the speed
+// at that target point
+static bool add_target_point(const target_t &t)
+{
+	if (commit_waypoint(t.point) == false)
+		return false;
+	return internal_add_target_point(t);
 }
 
 
@@ -601,7 +671,7 @@ void setup(void)
 	add_target_point({DK({{ home_left_angle, home_middle_angle, home_right_angle }}), Vec3f::zero(), 0.1f});
 
 	// go to an initial target position
-	add_target_point({Vec3f(0.15f, 0.0f, 0.0f), Vec3f::zero(), 2.0f});
+	add_target_point({Vec3f(0.15f, 0.0f, -0.05f), Vec3f::zero(), 2.0f});
 }
 
 
@@ -611,10 +681,21 @@ void loop(void)
 
 	// if there is space in the buffer, add targets to move the arm up and
 	// down by 10 cm, parallel to the Z axis in cartesian space
-	if (target_buffer_free_slots() >= 3 && count < 5) {
+	//if (target_buffer_free_slots() >= 3 && count < 5) {
+	//	count++;
+	//	add_target_point({Vec3f(0.15f, 0.0f, 0.10f), Vec3f::zero(), 2.0f});
+	//	add_target_point({Vec3f(0.15f, 0.0f, -0.05f), Vec3f::zero(), 2.0f});
+	//}
+
+	// if there is space in the buffer, add waypoints to move the arm in a
+	// circle on the Y/Z axis (constant X), stopping at 6 o'clock
+	if (target_buffer_free_slots() >= 38 && count < 5) {
 		count++;
-		add_target_point({Vec3f(0.15f, 0.0f, 0.10f), Vec3f::zero(), 2.0f});
-		add_target_point({Vec3f(0.15f, 0.0f, -0.05f), Vec3f::zero(), 2.0f});
+		for (int i = 0; i < 36; i++) {
+			float c, s, angle = radians((i + 1 - 9) * 10);
+			sincosf(angle, &s, &c);
+			add_waypoint(Vec3f(0.15f, c * 0.075f, s * 0.075f + 0.025f), 0.1, i == 35);
+		}
 	}
 
 	static u32_t last;
