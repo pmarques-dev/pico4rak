@@ -2,7 +2,9 @@
 
 ## Introduction
 
-The purpose of this project is to provide a solution to use the [[https://store.freenove.com/products/fnk0036|Freenove Robotik Arm Kit]] (RAK) with a PiPico board instead of the Raspberry Pi that the kit is supposed to be used with.
+The purpose of this project is to provide a solution to use the [Freenove Robotik Arm Kit](https://store.freenove.com/products/fnk0036) (RAK) with a PiPico board instead of the Raspberry Pi that the kit is supposed to be used with.
+
+![Robotic arm with PiPico2](docs/rak.jpg)
 
 There are several advantages in using a PiPico:
  - less complexity: a PiPico is a much simpler system with no OS and no complex software stack to deal with. It receives power and instantly starts controlling the arm
@@ -16,16 +18,16 @@ To be able to connect a PiPico to the robotic arm board, an adapter board is req
 
 The folder "gerber" contains the gerber files needed to manufacture the board. The board includes a few SMD components but they shouldn't be problematic for someone with a reasonable experience with a soldering iron.
 
+![PCB photo](docs/pcb.jpg)
+
 The folder also contains the schematic in PDF format.
 
 The board is designed to be mounted where the Raspberry Pi would be. It connects all the control pins of the robotic arm board to Pico pins and provides the remaining pins in a header.
 
 ## Software
 
-The software is still under development. The current version can home the arm (with some limitations), provides control code to move the arm in "axis space" and some functions to handle inverse kinematics.
+The software is still under development. The current version can home the arm and accept movement commands in cartesian space, with tool offset compensation.
 
 TODO:
- - move the homing code to the interrupt and handle it with a state machine. This should also change the homing sequence to move both L and R axis simultaneously (moving one at a time may fail depending on the initial position of the arm)
- - improve commands to move in cartesian space
+ - create functions to control the other peripherals in the arm board: buzzer, LEDs, servos
  - implement a protocol to be used over USB or WiFi (on PicoW boards) to send control commands from an external software running on a PC (for instance). This should also include control for the servos and other ancillary hardware (buzzer, leds, header GPIOs, ...)
-
