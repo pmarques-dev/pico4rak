@@ -655,6 +655,13 @@ static void home_all(void)
 	current_state = STATE_HOMING;
 }
 
+
+static void wait_for_stop(void)
+{
+	while (current_state != STATE_STOP)
+		;
+}
+
 void setup(void)
 {
 	Serial.begin(115200);
@@ -712,8 +719,13 @@ void setup(void)
 	// position to use to construct trajectories
 	add_target_point({DK({{ home_left_angle, home_middle_angle, home_right_angle }}), Vec3f::zero(), 0.1f});
 
+	// the robot needs to stop before we can set the tool offset
+	wait_for_stop();
+	set_tool_offset(Vec3f(0.02f, 0.0f, -0.0725f));
+
 	// go to an initial target position
-	add_target_point({Vec3f(0.15f, 0.0f, -0.05f), Vec3f::zero(), 2.0f});
+	//add_target_point({Vec3f(0.15f, 0.0f, -0.05f), Vec3f::zero(), 2.0f});
+	add_target_point({Vec3f(0.12f, -0.05f, -0.09f), Vec3f::zero(), 3.0f});
 }
 
 
@@ -744,18 +756,31 @@ void loop(void)
 	// (go to zero speed and precisely stop there) or just being normal
 	// waypoints (the arm passes through there but an angle that smooths the
 	// trajectory)
+	//if (target_buffer_free_slots() >= 8 && count < 10) {
+	//	count++;
+
+	//	bool all_final = count & 1;
+	//	add_waypoint(Vec3f(0.15f, 0.075f, -0.05f), 0.5, all_final);
+	//	add_waypoint(Vec3f(0.15f, 0.075f, 0.1f), 1.0, all_final);
+	//	add_waypoint(Vec3f(0.15f, -0.075f, 0.1f), 1.0, all_final);
+	//	add_waypoint(Vec3f(0.15f, -0.075f, -0.05f), 1.0, all_final);
+	//	add_waypoint(Vec3f(0.15f, 0.0f, -0.05f), 0.6, true);
+
+	//	// just do a 2 second pause at the same spot
+	//	add_waypoint(Vec3f(0.15f, 0.0f, -0.05f), 2.0, true);
+	//}
+
 	if (target_buffer_free_slots() >= 8 && count < 10) {
 		count++;
 
-		bool all_final = count & 1;
-		add_waypoint(Vec3f(0.15f, 0.075f, -0.05f), 0.5, all_final);
-		add_waypoint(Vec3f(0.15f, 0.075f, 0.1f), 1.0, all_final);
-		add_waypoint(Vec3f(0.15f, -0.075f, 0.1f), 1.0, all_final);
-		add_waypoint(Vec3f(0.15f, -0.075f, -0.05f), 1.0, all_final);
-		add_waypoint(Vec3f(0.15f, 0.0f, -0.05f), 0.6, true);
+		bool precise = true;
+		add_waypoint(Vec3f(0.12f, 0.05f, -0.09f), 0.5, precise);
+		add_waypoint(Vec3f(0.22f, 0.05f, -0.09f), 0.5, precise);
+		add_waypoint(Vec3f(0.22f, -0.05f, -0.09f), 0.5, precise);
+		add_waypoint(Vec3f(0.12f, -0.05f, -0.09f), 0.5, true);
 
 		// just do a 2 second pause at the same spot
-		add_waypoint(Vec3f(0.15f, 0.0f, -0.05f), 2.0, true);
+		add_waypoint(Vec3f(0.12f, -0.05f, -0.09f), 2.0, true);
 	}
 
 	static u32_t last;
