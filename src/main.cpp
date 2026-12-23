@@ -73,6 +73,9 @@ static const float home_left_angle = radians(21 + 90);
 static const float home_middle_angle = 0;
 static const float home_right_angle = radians(-5);
 
+// tool offset definition (can be set at runtime too by calling set_tool_offset)
+static Vec3f tool_offset;
+
 // -----------------------------------------------------------------------------
 // stepper hardware pin abstractions
 
@@ -227,10 +230,13 @@ public:
 
 // when we are moving we have one spline per cartesian axis
 static spline_t splines[3];
+
 // number of timer interrupts we already ran for this segment
 static int dt_count;
+
 // time advance per timer interrupt in [0..1] units, NOT seconds
 static float move_dt;
+
 // final speed of the segment in m/s to be used as the start speed of the next
 // segment in the trajectory
 static Vec3f end_speed;
@@ -238,8 +244,8 @@ static Vec3f end_speed;
 // -----------------------------------------------------------------------------
 //     trajectory buffer
 
-// trajectory midpoint definition. These structures can be used to both set a
-// new point and stored already parsed information for the interrupt routine
+// trajectory buffer definition: can store multiple target points that the robot
+// should move to in order, hitting each point at its target speed
 
 struct target_t {
 	Vec3f point;	// 3D target coord
@@ -275,7 +281,7 @@ static bool internal_add_target_point(const target_t &t)
 // waypoint / final point trajectory definition functions
 
 // internal function to commit a waypoint when we have another point
-static bool commit_waypoint(const Vec3f &new_pt)
+static bool internal_commit_waypoint(const Vec3f &new_pt)
 {
 	// if there was no way point, the commit "succeeded"
 	if (waypoint_time == 0.0)
@@ -312,7 +318,7 @@ static bool commit_waypoint(const Vec3f &new_pt)
 // the speed is actually zero and the point is committed immediately
 static bool add_waypoint(const Vec3f &pt, float time, bool final = false)
 {
-	if (commit_waypoint(pt) == false)
+	if (internal_commit_waypoint(pt) == false)
 		return false;
 
 	if (!final) {
@@ -332,7 +338,7 @@ static bool add_waypoint(const Vec3f &pt, float time, bool final = false)
 // at that target point
 static bool add_target_point(const target_t &t)
 {
-	if (commit_waypoint(t.point) == false)
+	if (internal_commit_waypoint(t.point) == false)
 		return false;
 	return internal_add_target_point(t);
 }
@@ -368,33 +374,44 @@ static angle3_t IK(const Vec3f &pt3d)
 	// default to good conversion, until something bad happens
 	ret.good = true;
 
-	ret.t[AXIS_MIDDLE] = atan2f(pt3d.y, pt3d.x);
+	// compute the target position of the arm joint based on the point
+	// passed and the tool offset vector (outputs theta, L, target_z)
+	float R = sqrtf(sqr(pt3d.x) + sqr(pt3d.y));
+	float phi = atan2f(pt3d.y, pt3d.x);
 
-	float d = sqrtf(sqr(pt3d.x) + sqr(pt3d.y));
-	float dz = sqrtf(sqr(d) + sqr(pt3d.z));
+	float sR_ratio = tool_offset.y / R;
+	saturate(sR_ratio, -1, 1, ret.good);
+	float theta = phi + asinf(sR_ratio);
+
+	float Rs_diff = sqr(R) - sqr(tool_offset.y);
+	if (Rs_diff < 0) {
+		Rs_diff = 0;
+		ret.good = false;
+	}
+	float L = sqrtf(Rs_diff) - tool_offset.x;
+
+	float target_z = pt3d.z - tool_offset.z;
+
+	// now compute the IK for the joint position
+
+	ret.t[AXIS_MIDDLE] = theta;
+
+	float dz = sqrtf(sqr(L) + sqr(target_z));
 
 	float cos_value = dz / (2 * arm_length);
 	saturate(cos_value, -1.0, 1.0, ret.good);
 	float i1 = acosf(cos_value);
 
-	ret.t[AXIS_LEFT] = i1 + atan2f(pt3d.z, d);;
+	ret.t[AXIS_LEFT] = i1 + atan2f(target_z, L);
 	saturate(ret.t[AXIS_LEFT], radians(-30), home_left_angle, ret.good);
 
-#if 0
-	// measured to take 1.4us on a RP2350
-	cos_value = (2 * sqr(arm_length) - sqr(dz)) / (2 * sqr(arm_length));
-	saturate(cos_value, -1.0, 1.0, ret.good);
-	i1 = acosf(cos_value);
-	ret.t[AXIS_RIGHT] = i1 + ret.t[AXIS_LEFT] - M_PI;
-#else
 	// measured to take between 1.26 and 1.43 us on a RP2350
 	float joint_z, joint_d;
 	sincosf(ret.t[AXIS_LEFT], &joint_z, &joint_d);
 	joint_z *= arm_length;
 	joint_d *= arm_length;
 
-	ret.t[AXIS_RIGHT] = atan2(pt3d.z - joint_z, d - joint_d);
-#endif
+	ret.t[AXIS_RIGHT] = atan2(target_z - joint_z, L - joint_d);
 	saturate(ret.t[AXIS_RIGHT], ret.t[AXIS_LEFT] - (home_left_angle + radians(45)), home_right_angle, ret.good);
 
 	return ret;
@@ -411,11 +428,36 @@ static Vec3f DK(const angle3_t &angle3)
 
 	float d = (cl + cr) * arm_length;
 
-	ret.x = cm * d;
-	ret.y = sm * d;
-	ret.z = (sl + sr) * arm_length;
+	//ret.x = cm * d + tool_offset.x * cm - tool_offset.y * sm;
+	ret.x = cm * (d + tool_offset.x) - tool_offset.y * sm;
+	//ret.y = sm * d + tool_offset.x * sm + tool_offset.y * cm;
+	ret.y = sm * (d + tool_offset.y) + tool_offset.x * sm;
+	ret.z = (sl + sr) * arm_length + tool_offset.z;
 
 	return ret;
+}
+
+static bool set_tool_offset(const Vec3f &new_offset)
+{
+	// make sure this is being called in STOP state
+	if (current_state != STATE_STOP)
+		return false;
+
+	// get the axis angles before adjusting the tool size
+	angle3_t cur_angles = IK(arm_state.pos);
+
+	// set the tool offset
+	tool_offset = new_offset;
+
+	// get the new cartesian coordinates of the tool position to adjust the
+	// current cartesian position
+	arm_state.pos = DK(cur_angles);
+
+	// also set the target position of the last trajectory point, so that
+	// the functions that extend from that point are not confused
+	target_buffer[(tb_in - 1) & (MAX_TARGETS - 1)].point = arm_state.pos;
+
+	return true;
 }
 
 
